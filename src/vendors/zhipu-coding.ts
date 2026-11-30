@@ -79,10 +79,12 @@ function formatResetIn(ts: number): string {
  *     { "type": "TOKENS_LIMIT", "percentage": 44, "nextResetTime": ... },  // 5h 窗口
  *     { "type": "TOKENS_LIMIT", "percentage": 53, "nextResetTime": ... }   // 每周窗口
  *   ] } }
- * 团队套餐（region=team）返回的是积分制条目，没有 TOKENS_LIMIT：
- * { "type": "CREDIT_LIMIT", "unit": 3, "number": 5, "usage": 35000,
- *   "currentValue": 1, "remaining": 34998, "percentage": 1, "nextResetTime": ... }
- * 这类条目没有 5h/每周的窗口语义，按「剩余额度」展示，进度条仍用接口给的 percentage。
+ * 团队套餐（region=team）返回的是积分制条目，没有 TOKENS_LIMIT，但窗口语义相同：
+ * { "type": "CREDIT_LIMIT", "unit": 3, "number": 5, "usage": 35000, ... }   // 5 小时窗口
+ * { "type": "CREDIT_LIMIT", "unit": 6, "number": 1, "usage": 155000, ... }  // 每周窗口
+ * number×unit 编码窗口时长（3=小时、6=周，由两条额度的重置间隔反推）；
+ * 窗口尚未开始时接口不给 nextResetTime，因此标签只能由 unit/number 判定，不能依赖时间戳。
+ * 主数字显示剩余额度，进度条仍用接口给的 percentage。
  */
 export const adapter: Adapter = async (config) => {
   const key = config.apiKey?.trim()
@@ -115,12 +117,14 @@ export const adapter: Adapter = async (config) => {
       level?: string
       limits?: {
         type: string
+        /** CREDIT_LIMIT 的时长编码：3=小时、6=周 */
+        unit?: number
+        number?: number
         percentage?: number
         nextResetTime?: number
         usage?: number
         currentValue?: number
         remaining?: number
-        number?: number
       }[]
     }
   }
@@ -172,22 +176,34 @@ export const adapter: Adapter = async (config) => {
     }
   }
 
+  /**
+   * CREDIT_LIMIT 的窗口名：number×unit 编码窗口时长（3=小时、6=周）。
+   * 编码未公开，映射来自实测：unit=3/number=5 的条目约 5 小时后重置，
+   * unit=6/number=1 的条目约 7 天后重置。未知编码退化为「周期额度 / 总额度」。
+   */
+  const creditLabel = (l: LimitItem): string => {
+    const n = l.number
+    if (n && l.unit === 3) return `${n} 小时额度`
+    if (n === 1 && l.unit === 6) return "每周额度"
+    if (n && l.unit === 6) return `${n} 周额度`
+    return l.nextResetTime ? "周期额度" : "总额度"
+  }
+
   const windows: QuotaWindow[] = []
   if (tokens[0]) windows.push(mkWindow(tokens[0], "5 小时限额"))
   if (tokens[1]) windows.push(mkWindow(tokens[1], "每周限额"))
 
-  // 团队套餐等积分制：没有令牌窗口时，按是否带重置时间把 CREDIT_LIMIT 分成周期额度 / 总额度
+  // 团队套餐等积分制：没有令牌窗口时，按 number×unit 还原 5 小时 / 每周窗口
   if (!windows.length) {
     const credits = all.filter((l) => l.type === "CREDIT_LIMIT")
-    const baseLabel = (l: LimitItem) => (l.nextResetTime ? "周期额度" : "总额度")
     const duplicates = new Map<string, number>()
     for (const l of credits) {
-      const key = baseLabel(l)
+      const key = creditLabel(l)
       duplicates.set(key, (duplicates.get(key) ?? 0) + 1)
     }
     const seq = new Map<string, number>()
     credits.forEach((l, i) => {
-      const key = baseLabel(l)
+      const key = creditLabel(l)
       const n = (seq.get(key) ?? 0) + 1
       seq.set(key, n)
       windows.push(mkCreditWindow(l, (duplicates.get(key) ?? 0) > 1 ? `${key} ${n}` : key, i))
