@@ -56,19 +56,21 @@ const BASE: Record<string, string> = {
   team: "https://open.bigmodel.cn",
 }
 
-/** nextResetTime(毫秒时间戳) → "3h 12m" 倒计时 */
+/** nextResetTime(毫秒时间戳) → "6d 23h" / "3h 12m" 倒计时（周级窗口按天展示） */
 function formatResetIn(ts: number): string {
   const ms = ts - Date.now()
   if (ms <= 0) return "即将重置"
-  const h = Math.floor(ms / 3_600_000)
+  const d = Math.floor(ms / 86_400_000)
+  const h = Math.floor((ms % 86_400_000) / 3_600_000)
   const m = Math.floor((ms % 3_600_000) / 60_000)
+  if (d > 0) return `${d}d ${String(h).padStart(2, "0")}h`
   return h > 0 ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m`
 }
 
 /**
  * 用量/配额查询：GET {base}/api/monitor/usage/quota/limit（裸 Key）
  * 个人版：无额外参数；团队版：追加 ?type=2 与请求头 bigmodel-organization / bigmodel-project
- * 响应示例：
+ * 响应示例（个人版，按令牌计费）：
  * { "code": 200, "msg": "操作成功", "success": true, "data": {
  *   "level": "pro",
  *   "limits": [
@@ -77,6 +79,10 @@ function formatResetIn(ts: number): string {
  *     { "type": "TOKENS_LIMIT", "percentage": 44, "nextResetTime": ... },  // 5h 窗口
  *     { "type": "TOKENS_LIMIT", "percentage": 53, "nextResetTime": ... }   // 每周窗口
  *   ] } }
+ * 团队套餐（region=team）返回的是积分制条目，没有 TOKENS_LIMIT：
+ * { "type": "CREDIT_LIMIT", "unit": 3, "number": 5, "usage": 35000,
+ *   "currentValue": 1, "remaining": 34998, "percentage": 1, "nextResetTime": ... }
+ * 这类条目没有 5h/每周的窗口语义，按「剩余额度」展示，进度条仍用接口给的 percentage。
  */
 export const adapter: Adapter = async (config) => {
   const key = config.apiKey?.trim()
@@ -123,14 +129,14 @@ export const adapter: Adapter = async (config) => {
   }
   const d = data.data
 
+  type LimitItem = NonNullable<NonNullable<typeof d.limits>[number]>
+  const all: LimitItem[] = d.limits ?? []
+
   // TOKENS_LIMIT 按重置时间升序 → 5 小时窗口、每周窗口
-  const tokens = (d.limits ?? [])
+  const tokens = all
     .filter((l) => l.type === "TOKENS_LIMIT")
     .sort((a, b) => (a.nextResetTime ?? 0) - (b.nextResetTime ?? 0))
-  const mkWindow = (
-    l: NonNullable<NonNullable<typeof d.limits>[number]>,
-    label: string
-  ): QuotaWindow => ({
+  const mkWindow = (l: LimitItem, label: string): QuotaWindow => ({
     id: `${l.type}-${label}`,
     label,
     usedPercent: Math.round(l.percentage ?? 0),
@@ -143,16 +149,65 @@ export const adapter: Adapter = async (config) => {
           : undefined,
   })
 
+  /**
+   * 积分制条目（团队套餐）：没有窗口概念，主数字显示剩余额度，进度条用接口百分比；
+   * 接口未给百分比时按 (usage - remaining) / usage 折算。
+   */
+  const mkCreditWindow = (l: LimitItem, label: string, index: number): QuotaWindow => {
+    const remain = l.remaining
+    const total = l.usage
+    const percent =
+      typeof l.percentage === "number"
+        ? Math.round(l.percentage)
+        : remain !== undefined && total
+          ? Math.round(((total - remain) / total) * 100)
+          : 0
+    return {
+      id: `credit-${index}`,
+      label,
+      usedPercent: Math.min(100, Math.max(0, percent)),
+      resetIn: l.nextResetTime ? formatResetIn(l.nextResetTime) : undefined,
+      value: remain !== undefined ? `${Math.round(remain)}` : undefined,
+      detail: total !== undefined ? `共 ${Math.round(total)}` : undefined,
+    }
+  }
+
   const windows: QuotaWindow[] = []
   if (tokens[0]) windows.push(mkWindow(tokens[0], "5 小时限额"))
   if (tokens[1]) windows.push(mkWindow(tokens[1], "每周限额"))
-  // 兜底：没有 TOKENS_LIMIT 时用 TIME_LIMIT 作为 5 小时窗口
-  if (!tokens.length) {
-    const tl = (d.limits ?? []).find((l) => l.type === "TIME_LIMIT")
+
+  // 团队套餐等积分制：没有令牌窗口时，按是否带重置时间把 CREDIT_LIMIT 分成周期额度 / 总额度
+  if (!windows.length) {
+    const credits = all.filter((l) => l.type === "CREDIT_LIMIT")
+    const baseLabel = (l: LimitItem) => (l.nextResetTime ? "周期额度" : "总额度")
+    const duplicates = new Map<string, number>()
+    for (const l of credits) {
+      const key = baseLabel(l)
+      duplicates.set(key, (duplicates.get(key) ?? 0) + 1)
+    }
+    const seq = new Map<string, number>()
+    credits.forEach((l, i) => {
+      const key = baseLabel(l)
+      const n = (seq.get(key) ?? 0) + 1
+      seq.set(key, n)
+      windows.push(mkCreditWindow(l, (duplicates.get(key) ?? 0) > 1 ? `${key} ${n}` : key, i))
+    })
+  }
+
+  // 兜底：既无令牌窗口也无积分条目时，用 TIME_LIMIT 作为 5 小时窗口
+  if (!windows.length) {
+    const tl = all.find((l) => l.type === "TIME_LIMIT")
     if (tl) windows.push(mkWindow(tl, "5 小时窗口"))
   }
+
   if (!windows.length) {
-    throw new Error(`响应缺少 limits：${JSON.stringify(d).slice(0, 120)}`)
+    // 注意：limits 可能存在却全是未知类型，报错要能区分这两种情况
+    const types = Array.from(new Set(all.map((l) => l.type))).join(" / ")
+    throw new Error(
+      all.length
+        ? `未识别的额度类型：${types}`
+        : `响应缺少 limits：${JSON.stringify(d).slice(0, 120)}`
+    )
   }
 
   return {
