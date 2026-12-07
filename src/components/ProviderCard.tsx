@@ -8,11 +8,25 @@ import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 import {
   AUTH_LABEL,
+  QUOTA_WARN_PERCENT,
   formatCountdown,
   type Account,
   type QuotaWindow,
   type VendorDef,
 } from "@/lib/types"
+
+/**
+ * 剩余比例：进度条与主数字统一按「剩余」展示（刚开始 100%，用尽归零）。
+ * 数据侧 usedPercent 语义不变（已用百分比），告警仍按已用 ≥ 阈值判定。
+ */
+function remainPercent(w: QuotaWindow): number {
+  return Math.min(100, Math.max(0, Math.round(100 - w.usedPercent)))
+}
+
+/** 占位窗口（如 OpenRouter 缺管理密钥时 value 为 "—"）：无可读数据，不画填充条 */
+function isUnknown(w: QuotaWindow): boolean {
+  return w.value === "—"
+}
 
 /* 瑞士风格细进度条：3px 轨道，过量/告警转信号红；window 为 null 时渲染灰色占位条 */
 function QuotaBar({
@@ -43,7 +57,8 @@ function QuotaBar({
       </div>
     )
   }
-  const danger = w.usedPercent >= 80
+  const danger = w.usedPercent >= QUOTA_WARN_PERCENT
+  const remain = remainPercent(w)
   return (
     <div>
       <div className="flex items-baseline justify-between">
@@ -68,7 +83,7 @@ function QuotaBar({
         >
           {w.value ?? (
             <>
-              {w.usedPercent}
+              {remain}
               <span className="text-sm font-medium sm:text-base">%</span>
             </>
           )}
@@ -82,7 +97,7 @@ function QuotaBar({
       <div className="mt-1 h-[3px] w-full bg-foreground/10 sm:mt-2">
         <div
           className={cn("h-full transition-all", danger ? "bg-accent" : "bg-foreground")}
-          style={{ width: `${Math.min(w.usedPercent, 100)}%` }}
+          style={{ width: `${isUnknown(w) ? 0 : remain}%` }}
         />
       </div>
     </div>
@@ -116,7 +131,8 @@ function CompactQuotaBar({
       </div>
     )
   }
-  const danger = w.usedPercent >= 80
+  const danger = w.usedPercent >= QUOTA_WARN_PERCENT
+  const remain = remainPercent(w)
   return (
     <div>
       <div
@@ -146,12 +162,12 @@ function CompactQuotaBar({
             danger && "text-accent"
           )}
         >
-          {w.value ?? `${w.usedPercent}%`}
+          {w.value ?? `${remain}%`}
         </span>
         <div className="h-[3px] flex-1 bg-foreground/10">
           <div
             className={cn("h-full transition-all", danger ? "bg-accent" : "bg-foreground")}
-            style={{ width: `${Math.min(w.usedPercent, 100)}%` }}
+            style={{ width: `${isUnknown(w) ? 0 : remain}%` }}
           />
         </div>
       </div>
