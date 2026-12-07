@@ -57,9 +57,13 @@ function num(value: unknown): number | null {
  *
  * 该端点在 OpenRouter 官方文档中被列入「Routes That Require a Management Key」，
  * 普通推理密钥会返回 403 Only management keys can perform this operation。
- * 取不到时返回 null 走降级分支——绝不用 usage（累计计数器）冒充余额。
+ * 失败时返回 { error }，由调用方把真实原因透出到卡片备注——不要笼统判成「密钥无效」。
  */
-async function accountCredits(key: string): Promise<{ total: number; used: number } | null> {
+type CreditsResult =
+  | { ok: true; total: number; used: number }
+  | { ok: false; error: string }
+
+async function accountCredits(key: string): Promise<CreditsResult> {
   try {
     const res = (await authGetJson(
       "https://openrouter.ai/api/v1/credits",
@@ -67,10 +71,15 @@ async function accountCredits(key: string): Promise<{ total: number; used: numbe
     )) as CreditsResponse
     const total = num(res.data?.total_credits)
     const used = num(res.data?.total_usage)
-    if (total === null || used === null) return null
-    return { total, used }
-  } catch {
-    return null
+    if (total === null || used === null) {
+      return {
+        ok: false,
+        error: `响应缺少 total_credits / total_usage：${JSON.stringify(res).slice(0, 120)}`,
+      }
+    }
+    return { ok: true, total, used }
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) }
   }
 }
 
@@ -94,7 +103,7 @@ export const adapter: Adapter = async (config) => {
   const managementKey = config.managementKey?.trim()
 
   // 两个端点相互独立，并行请求；/credits 失败不影响 /key 的结果
-  const [keyInfo, credits] = await Promise.all([
+  const [keyInfo, creditsResult] = await Promise.all([
     authGetJson("https://openrouter.ai/api/v1/key", key) as Promise<KeyInfoResponse>,
     // 管理密钥优先；未配置时仍用推理密钥试一次（同账号密钥具备管理权限时可直接生效）
     accountCredits(managementKey || key),
@@ -106,6 +115,8 @@ export const adapter: Adapter = async (config) => {
   const monthly = num(d.usage_monthly) ?? 0
   const keyRemaining = num(d.limit_remaining)
   const keyLimit = num(d.limit)
+  const credits = creditsResult.ok ? creditsResult : null
+  const creditsError = creditsResult.ok ? null : creditsResult.error
   const accountRemaining = credits ? credits.total - credits.used : null
 
   const noteParts: string[] = []
@@ -139,12 +150,12 @@ export const adapter: Adapter = async (config) => {
         label: "账户余额",
         usedPercent: 0,
         value: "—",
-        detail: managementKey ? "管理密钥无效" : "需管理密钥",
+        detail: managementKey ? "余额读取失败" : "需管理密钥",
       },
     ]
     noteParts.push(
       managementKey
-        ? "账户余额读取失败（请检查管理密钥是否有效）"
+        ? `账户余额读取失败：${creditsError ?? "未知错误"}`
         : "账户余额需管理密钥（openrouter.ai/docs/guides/overview/auth/management-api-keys）"
     )
   }

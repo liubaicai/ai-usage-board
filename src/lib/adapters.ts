@@ -48,14 +48,22 @@ export async function fetchAccountUsage(
   return runWithProxy(account.config.proxy?.trim() || undefined, async () => {
     const result = await adapter(account.config)
     const now = Date.now()
+    /**
+     * 本次拉取只要返回了额度数据（余额或窗口），就视为**完整快照**：
+     * 适配器未返回的那一类必须清空，否则上一次失败留下的占位会与新数据同时显示
+     * （如 OpenRouter 曾在管理密钥失效时写入「管理密钥无效」占位窗口，
+     *   密钥恢复后余额已读到，占位窗口却仍留在卡片上）。
+     * 适配器两者都没返回（仅状态/备注）时保留旧值，避免误清。
+     */
+    const hasQuotaData = result.balance !== undefined || result.windows !== undefined
     const next: Account = {
       ...account,
       plan: result.plan ?? account.plan,
       accountName: result.accountName ?? account.accountName,
       subscriptionExpiresAt:
         result.subscriptionExpiresAt ?? account.subscriptionExpiresAt,
-      balance: result.balance ?? account.balance,
-      windows: result.windows ?? account.windows,
+      balance: hasQuotaData ? result.balance : account.balance,
+      windows: hasQuotaData ? result.windows : account.windows,
       status: result.status ?? "ok",
       note: result.note,
       lastFetched: now,
