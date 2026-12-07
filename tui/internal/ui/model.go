@@ -324,15 +324,20 @@ func (m Model) renderCard(account api.Account, width int, selected bool) string 
 			reset = truncateWidth(reset, max(0, innerWidth-lipgloss.Width(label)-1))
 			lines = append(lines, alignLine(label, mutedStyle.Render(reset), innerWidth))
 			if !windowAvailable(window) {
-				lines = append(lines, mutedStyle.Render("—")+" "+progressBar(0, max(6, innerWidth-3)))
+				lines = append(lines, mutedStyle.Render("—")+" "+progressBar(0, 0, max(6, innerWidth-3)))
 				continue
 			}
-			value := fmt.Sprintf("%.0f%%", window.UsedPercent)
+			remain := remainPercent(window.UsedPercent)
+			if window.Value == unknownValue {
+				// 占位窗口（无可读数据，如 OpenRouter 缺管理密钥）：不画填充条
+				remain = 0
+			}
+			value := fmt.Sprintf("%.0f%%", remain)
 			if window.Value != "" {
 				value = window.Value
 			}
 			barWidth := max(6, innerWidth-lipgloss.Width(value)-2)
-			lines = append(lines, statusStyle(statusForPercent(window.UsedPercent)).Render(truncateWidth(value, max(5, innerWidth/3)))+" "+progressBar(window.UsedPercent, barWidth))
+			lines = append(lines, statusStyle(statusForPercent(window.UsedPercent)).Render(truncateWidth(value, max(5, innerWidth/3)))+" "+progressBar(remain, window.UsedPercent, barWidth))
 		}
 	}
 	// 主体最少 4 行：每个 window 占 2 行（label+bar），余额卡约 2-3 行；
@@ -389,13 +394,22 @@ func formatBalance(balance api.Balance) string {
 	return fmt.Sprintf("%s%.2f", symbol, balance.Amount)
 }
 
-func progressBar(percent float64, width int) string {
-	percent = math.Max(0, math.Min(100, percent))
-	filled := int(math.Round(percent / 100 * float64(width)))
+// remainPercent 把已用百分比换算为剩余百分比。
+// 进度条与主数字统一按「剩余」展示（刚开始 100%，用尽归零），与网页端一致；
+// 着色与告警仍按已用比例判定。
+func remainPercent(used float64) float64 {
+	return math.Max(0, math.Min(100, 100-used))
+}
+
+// progressBar 按剩余比例填充（remain），配色仍按已用比例（used）判定：
+// 越接近用尽，条越短且颜色越告警。
+func progressBar(remain, used float64, width int) string {
+	remain = math.Max(0, math.Min(100, remain))
+	filled := int(math.Round(remain / 100 * float64(width)))
 	color := colorOK
-	if percent >= dangerPercent {
+	if used >= dangerPercent {
 		color = colorError
-	} else if percent >= warnPercent {
+	} else if used >= warnPercent {
 		color = colorWarn
 	}
 	return lipgloss.NewStyle().Foreground(color).Render(strings.Repeat("█", filled)) +
@@ -532,6 +546,10 @@ const (
 	warnPercent   = 80
 	dangerPercent = 90
 )
+
+// unknownValue 是服务端占位窗口的主数字（无可读数据，如 OpenRouter 缺管理密钥）：
+// 这类窗口不画填充条，避免「未知」被渲染成满格剩余。
+const unknownValue = "—"
 
 func statusForPercent(percent float64) string {
 	if percent >= dangerPercent {
