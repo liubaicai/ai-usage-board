@@ -172,7 +172,14 @@ docker compose -f docker-compose.dev.yml down
              - HOME=/root
              - DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus
              - AGY_CLI_DISABLE_AUTO_UPDATE=true
+             # agy 访问 Google 端点通常需要代理（本项目自身请求走 node-fetch，不读这些变量）
+             - ALL_PROXY=socks5://10.0.24.2:20808
+             - HTTPS_PROXY=socks5://10.0.24.2:20808
+             - HTTP_PROXY=socks5://10.0.24.2:20808
+             - NO_PROXY=localhost,127.0.0.1,0.0.0.0
        ```
+       也可在宿主机 `~/.gemini/antigravity-cli/settings.json` 写 `allProxy` / `httpsProxy` / `httpProxy`（agy 两种方式都识别）；
+       **登录时同样需要代理**（服务器直连 `accounts.google.com` 会超时），登录前先 `export ALL_PROXY=… HTTPS_PROXY=…`。
        登录令牌存在系统 keyring（Linux 为 D-Bus secret-service，无文件回退），因此宿主机需运行
        `gnome-keyring-daemon`（或 KWallet）且处于**已解锁**状态；主机重启后需重新解锁，否则卡片会报认证失败。
 2. **编辑 / 删除**：点击卡脚左侧 ✏️ / 🗑 按钮修改或删除该账号（编辑时厂商不可更换，删除需弹窗确认）。
