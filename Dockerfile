@@ -38,7 +38,13 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=5173
 ENV HOSTNAME=0.0.0.0
 
-# 直接使用 node:20-alpine 自带的 node 用户（uid=1000），匹配 Linux 默认首用户
+# agy 是 Go 程序，TLS 校验依赖系统根证书；slim 镜像默认不带 ca-certificates，
+# 缺失时容器内执行会报 x509: certificate signed by unknown authority
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# 直接使用基础镜像自带的 node 用户（uid=1000），匹配 Linux 默认首用户
 # standalone 运行产物（含 server.js 与所需 node_modules）
 COPY --from=builder --chown=node:node /app/.next/standalone ./
 # 静态资源（standalone 产物不包含 .next/static，需手动复制）
