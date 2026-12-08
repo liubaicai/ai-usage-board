@@ -158,7 +158,23 @@ docker compose -f docker-compose.dev.yml down
    - **Antigravity 无需填写凭据**：服务端直接执行官方命令 `agy -p /usage` 并解析输出（Gemini 与 Claude & GPT 两组的 5 小时 / 每周剩余额度）。前置条件是**部署机已安装 agy CLI 并完成 Google 登录**——凭据由 CLI 自行管理，本项目不再接触 token。
      - 可执行文件默认按 PATH 查找 `agy`；若不在 PATH，用环境变量 `AGY_BIN`（或 `ANTIGRAVITY_AGY_BIN`）指定绝对路径。
      - 该接入不发网络请求，表单不展示代理输入；命令超时 60 秒。
-     - Docker 部署的容器内没有 agy，该接入只在装有 agy 的宿主机上可用（卡片会提示「未找到 agy 命令」）。
+     - Docker 部署的容器内没有 agy，需要在宿主机安装并挂载（运行镜像已改为 Debian/glibc，可直接执行）：
+       ```yaml
+       services:
+         ai-usage-board:
+           user: "0:0"                                  # 访问宿主机 D-Bus 会话需要与登录用户同 uid
+           volumes:
+             - /opt/agy/agy:/usr/local/bin/agy:ro       # agy 二进制
+             - /root/.gemini:/root/.gemini              # CLI 配置与缓存
+             - /run/user/0/bus:/run/user/0/bus          # 会话总线（secret-service 读令牌）
+           environment:
+             - AGY_BIN=/usr/local/bin/agy
+             - HOME=/root
+             - DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus
+             - AGY_CLI_DISABLE_AUTO_UPDATE=true
+       ```
+       登录令牌存在系统 keyring（Linux 为 D-Bus secret-service，无文件回退），因此宿主机需运行
+       `gnome-keyring-daemon`（或 KWallet）且处于**已解锁**状态；主机重启后需重新解锁，否则卡片会报认证失败。
 2. **编辑 / 删除**：点击卡脚左侧 ✏️ / 🗑 按钮修改或删除该账号（编辑时厂商不可更换，删除需弹窗确认）。
 3. **刷新**：
    - **全局刷新间隔**：元信息条右侧下拉统一设定（30 秒 ~ 1 小时，或手动）。

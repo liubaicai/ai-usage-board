@@ -28,7 +28,10 @@ RUN npm run build
 # ============================================================
 # 阶段 3：精简运行镜像
 # ============================================================
-FROM node:20-alpine AS runner
+# 运行阶段用 Debian（glibc）而非 Alpine：Antigravity 接入需要在容器内执行官方 `agy`
+# 二进制（glibc 动态链接的 Go 程序），musl 镜像无法直接运行。构建阶段仍用 Alpine，
+# 产物是平台无关的 JS，不受影响。
+FROM node:20-bookworm-slim AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
