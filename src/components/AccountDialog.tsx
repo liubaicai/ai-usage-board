@@ -299,8 +299,9 @@ export function AccountDialog({ open, initial, onClose, onSave }: AccountDialogP
         out[f.key] = raw
       }
     }
-    // 代理地址（可选）：所有厂商通用，不参与厂商字段的密钥哨兵逻辑
-    out.proxy = proxy.trim()
+    // 代理地址（可选）：所有厂商通用，不参与厂商字段的密钥哨兵逻辑；
+    // noProxy 的接入（如本机 CLI）不展示代理输入，保存时清空历史值
+    out.proxy = vendor.noProxy ? "" : proxy.trim()
     onSave({
       vendorId,
       label: label.trim() || vendor.name,
@@ -420,21 +421,31 @@ export function AccountDialog({ open, initial, onClose, onSave }: AccountDialogP
             </div>
           ))}
 
-          {/* 代理地址（可选）：所有接入通用，填写后该接入的请求全部走代理 */}
-          <div>
-            <label className={labelCls}>代理（可选）</label>
-            <input
-              className={inputCls}
-              placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080（留空直连）"
-              value={proxy}
-              onChange={(e) => setProxy(e.target.value)}
-              spellCheck={false}
-              autoComplete="off"
-            />
-            <p className="mt-1.5 text-[10px] tracking-[0.08em] text-muted-foreground">
-              该接入的厂商请求（含 token 自动刷新）将通过此代理发出，支持 HTTP / SOCKS4 / SOCKS5。
+          {/* 无需凭据的接入（如本机 CLI）：说明数据来源，避免误以为漏填 */}
+          {visibleFields.length === 0 && (
+            <p className="border border-border px-3 py-2.5 text-[11px] leading-relaxed text-muted-foreground">
+              该接入无需填写凭据：服务端直接执行本机命令读取配额。请确保部署机已安装对应
+              CLI 并完成登录。
             </p>
-          </div>
+          )}
+
+          {/* 代理地址（可选）：所有接入通用，填写后该接入的请求全部走代理 */}
+          {!vendor.noProxy && (
+            <div>
+              <label className={labelCls}>代理（可选）</label>
+              <input
+                className={inputCls}
+                placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080（留空直连）"
+                value={proxy}
+                onChange={(e) => setProxy(e.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+              />
+              <p className="mt-1.5 text-[10px] tracking-[0.08em] text-muted-foreground">
+                该接入的厂商请求（含 token 自动刷新）将通过此代理发出，支持 HTTP / SOCKS4 / SOCKS5。
+              </p>
+            </div>
+          )}
 
           {/* OAuth 设备授权面板（Codex / GitHub Copilot） */}
           {(vendor.oauthFlow === "codex" && config.authMethod === "oauth") ||

@@ -55,7 +55,7 @@
 - **防烧屏屏幕保护**：整页按 1–4 px 八向缓慢位移打散静态图案，可叠加常态压暗、定时息屏与「亮屏时段」（时段外整屏纯黑但仍保持全屏，轻触临时点亮），用于手机、平板长期挂机显示
 - **全栈后端**：厂商接口请求、卡片列表/顺序、账号配置与 API Key 全部存放在后端，单一 JSON 文件存储
 
-> 💡 接入进度：**Codex（5 种授权）、Claude Code、GitHub Copilot（设备授权/PAT）、Gemini CLI、Antigravity（agy CLI，仅 Gemini 模型组的 5h/每周配额）、Command Code（commandcode.ai，Cookie 计费 5h/每周）、Ollama Cloud（API Key，5h/每周额度）、MiniMax（Coding Plan）、Cursor、Windsurf（Devin）、Kilo（Kilo Pass）、OpenCode、WorkBuddy（腾讯云 CodeBuddy）、豆包工作（字节跳动，Cookie 授权，当前时段/近 7 天双窗口）、DeepSeek、SiliconFlow、Moonshot (Kimi)、OpenRouter、GLM Coding Plan、中转站（OpenAI 兼容计费）** 均已接通真实查询（服务端直连厂商 API）。其中 Moonshot / 智谱 Coding Plan 区分国内/国际站（智谱另支持国内团队版）；**中转站**支持 new-api / one-api / uni-api / sub2api 三类计费接口，自动检测或手动指定格式。项目**不含任何 mock 数据**，厂商目录只保留已接入的供应商。新增厂商：在 `src/vendors/` 新建文件（导出 `VendorDef` + `Adapter`），再到 `index.ts` 注册即可。
+> 💡 接入进度：**Codex（5 种授权）、Claude Code、GitHub Copilot（设备授权/PAT）、Gemini CLI、Antigravity（服务端执行 `agy -p /usage`，Gemini 与 Claude & GPT 两组 5h/每周配额）、Command Code（commandcode.ai，Cookie 计费 5h/每周）、Ollama Cloud（API Key，5h/每周额度）、MiniMax（Coding Plan）、Cursor、Windsurf（Devin）、Kilo（Kilo Pass）、OpenCode、WorkBuddy（腾讯云 CodeBuddy）、豆包工作（字节跳动，Cookie 授权，当前时段/近 7 天双窗口）、DeepSeek、SiliconFlow、Moonshot (Kimi)、OpenRouter、GLM Coding Plan、中转站（OpenAI 兼容计费）** 均已接通真实查询（服务端直连厂商 API；Antigravity 例外，走本机 CLI）。其中 Moonshot / 智谱 Coding Plan 区分国内/国际站（智谱另支持国内团队版）；**中转站**支持 new-api / one-api / uni-api / sub2api 三类计费接口，自动检测或手动指定格式。项目**不含任何 mock 数据**，厂商目录只保留已接入的供应商。新增厂商：在 `src/vendors/` 新建文件（导出 `VendorDef` + `Adapter`），再到 `index.ts` 注册即可。
 >
 > ⚠️ 已知限制：① **智谱按量计费**账户无任何公开余额/配额 API（余额只能看控制台）；② **Codex Cookie 方式与 OAuth 设备授权**需要能直连 OpenAI 的网络（ChatGPT/Cloudflare 会拦截数据中心 IP），优先使用 auth.json / sub2api / cliproxy 三种 JSON 授权；③ **豆包工作**走网页端内部接口（`subscription/quota/summary`），官方无开放 API，Cookie 失效时需重新登录复制，且接口只返回百分比、不返回绝对额度数值。每个接入可在配置中**指定独立 HTTP/SOCKS 代理**，规避网络拦截。
 
@@ -155,19 +155,10 @@ docker compose -f docker-compose.dev.yml down
 1. **新增接入**：点击报头右上角「+ 新增接入」→ 在九宫格中选择供应商 → 按提示填写凭据与昵称 → 添加。
    - 例如 Codex 需要粘贴 `~/.codex/auth.json` 内容；Kimi 需要网页 Cookie；阿里云百炼需要 API Key + OrgID。
    - 凭据保存在**后端** `data/store.json`，前端只显示"已保存"占位，编辑时留空则保持不变。
-   - **Antigravity 的 token 从哪拿**：先在本机跑一次 `agy`（Antigravity CLI）并完成 Google 登录，然后按平台取：
-     - **macOS**：`~/.gemini/oauth_creds.json`
-     - **Linux**：`~/.gemini/antigravity-cli/antigravity-oauth-token`
-     - **Windows**：没有 token 文件，凭据存在**凭据管理器**里（控制面板 → 用户账户 → 凭据管理器 → Windows 凭据 → 通用凭据，名为 `gemini:antigravity`，密码框内容就是那段 JSON）。用 `scripts/export-agy-token.ps1` 可直接打印出来：
-       ```powershell
-       powershell -ExecutionPolicy Bypass -File .\scripts\export-agy-token.ps1
-       ```
-       把输出整段粘贴进「agy 登录 token JSON」即可（仓库会自动解析嵌套的 `token` 对象，并用 `id_token_email` 作账号名）。
-     - 凭据里的 `refresh_token` **必须**配合 OAuth Client Secret 才能续期，否则 access_token 过期（约 1 小时）后就会报错。加 `-WithSecret` 让脚本顺手从本机 `agy.exe` 里试出可用的那个 secret：
-       ```powershell
-       powershell -ExecutionPolicy Bypass -File .\scripts\export-agy-token.ps1 -WithSecret
-       ```
-       把最后一行 `GOCSPX-...` 填进账号的「Client Secret」，或给服务端设置环境变量 `ANTIGRAVITY_CLIENT_SECRET`。该值属于本机密钥，**不要提交进仓库**。
+   - **Antigravity 无需填写凭据**：服务端直接执行官方命令 `agy -p /usage` 并解析输出（Gemini 与 Claude & GPT 两组的 5 小时 / 每周剩余额度）。前置条件是**部署机已安装 agy CLI 并完成 Google 登录**——凭据由 CLI 自行管理，本项目不再接触 token。
+     - 可执行文件默认按 PATH 查找 `agy`；若不在 PATH，用环境变量 `AGY_BIN`（或 `ANTIGRAVITY_AGY_BIN`）指定绝对路径。
+     - 该接入不发网络请求，表单不展示代理输入；命令超时 60 秒。
+     - Docker 部署的容器内没有 agy，该接入只在装有 agy 的宿主机上可用（卡片会提示「未找到 agy 命令」）。
 2. **编辑 / 删除**：点击卡脚左侧 ✏️ / 🗑 按钮修改或删除该账号（编辑时厂商不可更换，删除需弹窗确认）。
 3. **刷新**：
    - **全局刷新间隔**：元信息条右侧下拉统一设定（30 秒 ~ 1 小时，或手动）。
@@ -197,7 +188,6 @@ ai-usage-board/
 ├── tsconfig.json
 ├── LICENSE
 ├── docs/                    # 文档与界面截图
-├── scripts/                 # 辅助脚本（export-agy-token.ps1：从 Windows 凭据管理器导出 Antigravity token）
 ├── tui/                     # Go + Bubble Tea 跨平台终端客户端（单文件发布）
 ├── data/                    # 运行期生成：store.json（含密钥，已 gitignore）
 └── src/
@@ -221,7 +211,7 @@ ai-usage-board/
     │   └── ui/               # shadcn 基础组件（button / badge）
     ├── vendors/              # 厂商目录：每家厂商一个独立文件（含接入方式 + 适配器）
     │   ├── index.ts          # 聚合 VENDORS / VENDOR_MAP / ADAPTERS
-    │   ├── antigravity.ts    # Google Antigravity (agy CLI) · 订阅制，仅 Gemini 组 5h/每周配额（fraction）
+    │   ├── antigravity.ts    # Google Antigravity · 订阅制，执行本机 `agy -p /usage` 解析两组 5h/每周剩余额度
     │   ├── commandcode.ts    # Command Code (commandcode.ai) · 订阅制，Cookie 计费 5h/每周（USD）
     │   ├── ollama-cloud.ts  # Ollama Cloud · 订阅制，5h/每周额度（fraction，API Key）
     │   ├── codex-common.ts   # Codex 共用：授权解析 + wham/usage 查询 + token 主动/被动刷新 + 账号信息（名称/订阅到期）

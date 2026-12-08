@@ -8,8 +8,9 @@
  * - json:      导入授权 JSON（Codex auth.json）
  * - oauth:     设备授权 / 网页登录回调（Claude Code）
  * - key+org:   Key + OrgID（阿里云百炼等）
+ * - cli:       本机命令行（Antigravity：服务端直接执行 `agy -p /usage`）
  */
-export type AuthType = "cookie" | "apikey" | "json" | "oauth" | "key+org"
+export type AuthType = "cookie" | "apikey" | "json" | "oauth" | "key+org" | "cli"
 
 export type ProviderKind = "subscription" | "payg"
 
@@ -51,6 +52,8 @@ export interface VendorDef {
   compact?: boolean
   /** 可选：设备授权流程标识（Codex / Copilot），存在时对话框渲染 OAuth 授权面板 */
   oauthFlow?: "codex" | "copilot" | "workbuddy"
+  /** 该接入不发网络请求（如本机 CLI），表单不展示代理输入，保存时清空 proxy */
+  noProxy?: boolean
   fields: ConfigField[]
 }
 
@@ -171,6 +174,7 @@ export const AUTH_LABEL: Record<AuthType, string> = {
   json: "JSON",
   oauth: "OAUTH",
   "key+org": "KEY+ORG",
+  cli: "CLI",
 }
 
 /** 刷新间隔选项（秒）。inherit 仅用于单卡设置 */

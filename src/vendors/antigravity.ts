@@ -1,482 +1,222 @@
-import { postForm, postJson } from "@/lib/http"
-import type { Adapter, FetchResult } from "@/lib/adapters"
+import type { Adapter } from "@/lib/adapters"
 import { statusFromWindows, type QuotaWindow, type VendorDef } from "@/lib/types"
 
 /**
  * Google Antigravity（agy CLI）· 订阅制
- * 接入方式：粘贴 agy 登录凭据（Google OAuth JSON，含 refresh_token）：
- *  - macOS:   ~/.gemini/oauth_creds.json                        （扁平格式）
- *  - Linux:   ~/.gemini/antigravity-cli/antigravity-oauth-token  （{token:{...}} 嵌套格式）
- *  - Windows: 系统凭据管理器 → 「Windows 凭据」→ 通用凭据「gemini:antigravity」，
- *     展开后 password 字段即为上述 JSON（可用 README 里的 PowerShell 片段导出）
- * 流程：刷新 access_token（oauth2.googleapis.com/token，默认用 Antigravity 内置 OAuth client）→
- *   POST cloudcode-pa.googleapis.com/v1internal:loadCodeAssist（拿套餐 / 项目 ID）→
- *   POST v1internal:retrieveUserQuotaSummary（分组配额摘要，目前唯一暴露每周限额的接口，
- *     响应 groups[].buckets[].window ∈ {5h, weekly} + remainingFraction/resetTime）
- * 展示：仅取 Gemini 组的「5 小时限额」+「每周限额」两行（真实数据），
- *   Claude & GPT 组不展示；retrieveUserQuotaSummary 不可用时回退 fetchAvailableModels
- *   （5h 真实 + 每周占位）。
- * Antigravity 配额为按模型计（fraction 0.0-1.0，1.0 = 全部剩余），5 小时 / 每周窗口。
+ *
+ * 接入方式：**直接执行官方命令 `agy -p /usage`**，解析其输出。
+ * 官方政策收紧后不再允许用登录 token 直连内部配额接口，故旧实现
+ * （OAuth 刷新 → loadCodeAssist → retrieveUserQuotaSummary / fetchAvailableModels）
+ * 已整体移除，账号配置不再需要 token / Client ID / Client Secret / 项目 ID，也不需要代理。
+ *
+ * 命令输出（制表符或多个空格分隔，时间可能是 ISO UTC 或 `YYYY-MM-DD HH:mm CST`）：
+ *   Quota:
+ *   Gemini Models          Weekly Limit Remaining     80%   2026-12-13 12:11 CST
+ *   Gemini Models          Five Hour Limit Remaining  47%   2026-12-08 15:28 CST
+ *   Claude and GPT models  Weekly Limit Remaining     100%  1970-01-01 08:00 CST
+ *   Claude and GPT models  Five Hour Limit Remaining  100%  1970-01-01 08:00 CST
+ *
+ * 语义：百分比是**剩余**比例（与本面板进度条口径一致），时间戳是重置时刻；
+ * 1970-01-01 表示该窗口尚未使用、无重置时间。
+ *
+ * 前置条件：部署机需安装 agy CLI 并已完成 Google 登录（凭据由 CLI 自行管理）。
+ * 可执行文件默认按 PATH 查找 `agy`，可用环境变量 AGY_BIN / ANTIGRAVITY_AGY_BIN 指定绝对路径。
  */
-
-/**
- * Antigravity 应用内置 OAuth client ID（app bundle 反编译，公开非敏感）。
- * client_secret 属敏感信息，不硬编码进仓库：
- *  - 账号配置字段 clientSecret（优先）
- *  - 环境变量 ANTIGRAVITY_CLIENT_SECRET（部署级，Docker 用 environment 注入）
- * 两者均未提供时明确报错。client_id 默认取内置值，可在账号配置中覆盖。
- */
-const DEFAULT_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
-
-/** 从环境变量读取 Antigravity OAuth client secret（避免密钥进公开仓库） */
-function defaultClientSecret(): string | undefined {
-  const v = process.env.ANTIGRAVITY_CLIENT_SECRET
-  return v && v.trim() ? v.trim() : undefined
-}
-
-const CLOUDCODE_BASE_URL = "https://cloudcode-pa.googleapis.com"
-const DAILY_CLOUDCODE_BASE_URL = "https://daily-cloudcode-pa.googleapis.com"
-/** 内部/自动补全模型黑名单：命中即从展示中剔除（模型集会动态变化，保持容错匹配） */
-const INTERNAL_PATTERNS = [/^chat_/i, /^tab_/i, /^rev19/i, /gemini 2\.5/i, /gemini 3 pro image/i]
 
 export const antigravity: VendorDef = {
   id: "antigravity",
   name: "Antigravity",
   vendor: "Google",
   kind: "subscription",
-  authType: "json",
-  defaultPlan: "Pro",
-  // 与 Codex 一致的两行：5 小时限额 + 每周限额（仅 Gemini 组）
-  windowTemplates: [
-    { id: "antigravity-5h", label: "5 小时限额" },
-    { id: "antigravity-weekly", label: "每周限额" },
-  ],
-  fields: [
-    {
-      key: "content",
-      label: "agy 登录 token JSON",
-      placeholder:
-        "macOS: ~/.gemini/oauth_creds.json ｜ Linux: ~/.gemini/antigravity-cli/antigravity-oauth-token ｜ Windows: 凭据管理器「gemini:antigravity」，用 scripts/export-agy-token.ps1 导出",
-      multiline: true,
-      secret: true,
-      required: true,
-    },
-    {
-      key: "clientId",
-      label: "OAuth Client ID（可选）",
-      placeholder: "默认 Antigravity 内置客户端，一般留空",
-    },
-    {
-      key: "clientSecret",
-      label: "OAuth Client Secret（可选）",
-      placeholder: "留空则读环境变量 ANTIGRAVITY_CLIENT_SECRET",
-      secret: true,
-    },
-    {
-      key: "projectId",
-      label: "项目 ID（可选）",
-      placeholder: "留空自动从 loadCodeAssist 获取",
-    },
-  ],
+  authType: "cli",
+  /** 走本机命令、不发网络请求，表单不展示代理输入 */
+  noProxy: true,
+  // 无需任何凭据输入：配额由服务端调用本机 agy 读取
+  fields: [],
 }
 
-interface Creds {
-  clientId?: string
-  clientSecret?: string
-  refreshToken?: string
-  accessToken?: string
-  idToken?: string
-  /** 凭据里直接带的邮箱（Windows 凭据管理器形态：顶层 id_token_email，无 id_token） */
-  email?: string
+/** 命令超时：实测正常返回约 7 秒，留足余量 */
+const AGY_TIMEOUT_MS = 60_000
+
+/** 去掉 ANSI 颜色序列（CLI 在不同终端下可能带色） */
+function stripAnsi(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/\x1B\[[0-9;]*[A-Za-z]/g, "")
 }
 
-/** 兼容三种凭据形态：Linux 嵌套 {token:{...}}、macOS/Windows 扁平、Gemini oauth_creds 格式 */
-function parseCreds(content: string): Creds {
-  const obj = JSON.parse(content) as Record<string, unknown>
-  const inner =
-    obj.token && typeof obj.token === "object"
-      ? (obj.token as Record<string, unknown>)
-      : obj
-  const str = (v: unknown): string | undefined =>
-    typeof v === "string" && v ? v : undefined
-  return {
-    clientId: str(obj.clientId) ?? str(obj.client_id),
-    clientSecret: str(obj.clientSecret) ?? str(obj.client_secret),
-    refreshToken: str(inner.refresh_token) ?? str(obj.refreshToken) ?? str(obj.refresh_token),
-    accessToken: str(inner.access_token) ?? str(obj.accessToken) ?? str(obj.access_token),
-    idToken: str(obj.id_token) ?? str(inner.id_token),
-    // agy 在 Windows 凭据管理器里把邮箱单独存为 id_token_email（不带 id_token 本体）
-    email: str(obj.id_token_email) ?? str(inner.id_token_email),
-  }
-}
-
-/** 从 id_token（JWT）中解出邮箱，用作账号名；失败返回 undefined */
-function emailFromIdToken(idToken?: string): string | undefined {
-  if (!idToken) return undefined
-  try {
-    const payload = idToken.split(".")[1]
-    if (!payload) return undefined
-    let json: string
-    try {
-      json = Buffer.from(payload, "base64url").toString("utf8")
-    } catch {
-      json = Buffer.from(payload, "base64").toString("utf8")
-    }
-    const data = JSON.parse(json) as { email?: string }
-    return data.email
-  } catch {
-    return undefined
-  }
-}
-
-async function refreshAccessToken(
-  clientId: string,
-  clientSecret: string,
-  refreshToken: string
-): Promise<string> {
-  const body = new URLSearchParams({
-    client_id: clientId,
-    client_secret: clientSecret,
-    refresh_token: refreshToken,
-    grant_type: "refresh_token",
-  })
-  const { status, data } = await postForm("https://oauth2.googleapis.com/token", body)
-  if (status !== 200 || !data.access_token) {
-    throw new Error(
-      `刷新 access_token 失败：HTTP ${status}${data.error_description ? `（${data.error_description}）` : ""}`
-    )
-  }
-  return String(data.access_token)
-}
-
-/** 拉取套餐与项目 ID（loadCodeAssist）；失败仅告警，不阻断配额查询 */
-async function loadCodeAssist(accessToken: string): Promise<{
-  projectId?: string
-  plan?: string
-}> {
-  try {
-    const data = (await postJson(
-      `${CLOUDCODE_BASE_URL}/v1internal:loadCodeAssist`,
+/** 执行 `agy -p /usage` 并返回 stdout（纯文本）。
+ *  注意：动态 import node:child_process —— 客户端 bundle 也会加载厂商文件（只取 VendorDef），
+ *  顶层静态引入 Node 内建模块会被 next.config 的 alias 置空，动态引入可确保只在服务端解析。 */
+async function runAgyUsage(): Promise<string> {
+  const bin =
+    (process.env.AGY_BIN || process.env.ANTIGRAVITY_AGY_BIN || "agy").trim() || "agy"
+  const { execFile } = await import("child_process")
+  return new Promise<string>((resolve, reject) => {
+    execFile(
+      bin,
+      ["-p", "/usage"],
       {
-        metadata: {
-          ideType: "ANTIGRAVITY",
-          platform: "PLATFORM_UNSPECIFIED",
-          pluginType: "GEMINI",
-        },
+        timeout: AGY_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
       },
-      {
-        Authorization: `Bearer ${accessToken}`,
-        "User-Agent": ANTIGRAVITY_CLI_UA,
+      (err, stdout, stderr) => {
+        const out = stripAnsi(String(stdout ?? ""))
+        if (!err) {
+          resolve(out)
+          return
+        }
+        const e = err as NodeJS.ErrnoException & { killed?: boolean }
+        if (e.code === "ENOENT") {
+          reject(
+            new Error(
+              `未找到 agy 命令（${bin}）：请在部署机安装 Antigravity CLI 并完成登录，或用环境变量 AGY_BIN 指定可执行文件路径`
+            )
+          )
+          return
+        }
+        if (e.killed) {
+          reject(new Error(`agy -p /usage 超时（${AGY_TIMEOUT_MS / 1000} 秒）`))
+          return
+        }
+        const detail = stripAnsi(String(stderr ?? "")).trim().slice(0, 200)
+        reject(
+          new Error(
+            `agy -p /usage 执行失败：${e.message.trim()}${detail ? ` ｜ ${detail}` : ""}`
+          )
+        )
       }
-    )) as Record<string, unknown>
-    const proj = data.cloudaicompanionProject as
-      | Record<string, unknown>
-      | undefined
-    const projectId =
-      (typeof proj?.projectId === "string" ? proj.projectId : undefined) ??
-      (typeof proj?.id === "string" ? proj.id : undefined) ??
-      (typeof proj?.name === "string" ? proj.name : undefined)
-    const tier = data.currentTier as Record<string, unknown> | undefined
-    const planInfo = data.planInfo as Record<string, unknown> | undefined
-    const plan =
-      (typeof tier?.name === "string" ? tier.name : undefined) ??
-      (typeof planInfo?.planName === "string" ? planInfo.planName : undefined) ??
-      (typeof planInfo?.name === "string" ? planInfo.name : undefined)
-    return { projectId, plan }
-  } catch {
-    // loadCodeAssist 对部分账户/网络不可用，配额主查询仍可继续（project 可留空）
-    return {}
-  }
+    )
+  })
 }
 
-interface ModelRow {
-  id: string
-  displayName: string
+interface UsageRow {
+  /** 原始分组名，如 Gemini Models / Claude and GPT models */
+  group: string
+  /** 原始窗口名，如 Weekly Limit Remaining */
+  window: string
+  /** 剩余百分比 0-100 */
   remaining: number
-  resetTime?: string
+  /** 重置时刻原文 */
+  resetRaw?: string
 }
 
-/** 查询各模型配额；base URL 主备切换（daily → 正式） */
-async function fetchAvailableModels(
-  accessToken: string,
-  projectId?: string
-): Promise<ModelRow[]> {
-  const body = projectId ? { project: projectId } : {}
-  const headers = {
-    Authorization: `Bearer ${accessToken}`,
-    // 同 UA 门控：版本过低会拿不到 Gemini 3.8 / 4 系列模型，回退结果会失真
-    "User-Agent": ANTIGRAVITY_CLI_UA,
-  }
-  let data: Record<string, unknown>
-  try {
-    data = (await postJson(
-      `${CLOUDCODE_BASE_URL}/v1internal:fetchAvailableModels`,
-      body,
-      headers
-    )) as Record<string, unknown>
-  } catch {
-    data = (await postJson(
-      `${DAILY_CLOUDCODE_BASE_URL}/v1internal:fetchAvailableModels`,
-      body,
-      headers
-    )) as Record<string, unknown>
-  }
-  const models = data.models as Record<string, unknown> | undefined
-  if (!models) {
-    throw new Error(`fetchAvailableModels 响应缺少 models：${JSON.stringify(data).slice(0, 150)}`)
-  }
-  const rows: ModelRow[] = []
-  for (const [id, v] of Object.entries(models)) {
-    const info = v as Record<string, unknown> | undefined
-    if (!info) continue
-    if (info.isInternal === true) continue
-    const displayName = typeof info.displayName === "string" ? info.displayName : ""
-    if (!displayName) continue
-    if (INTERNAL_PATTERNS.some((re) => re.test(displayName) || re.test(id))) continue
-    const qi = info.quotaInfo as Record<string, unknown> | undefined
-    const frac = qi?.remainingFraction
-    if (typeof frac !== "number" || !Number.isFinite(frac)) continue
+/** 匹配一行配额：<分组> <窗口> Limit Remaining <百分比>% [重置时间] */
+const ROW_RE =
+  /^(.+?)\s+((?:five[\s-]*hour|weekly|monthly|daily|hourly)\s+limit\s+remaining)\s+(\d+(?:\.\d+)?)%\s*(.*)$/i
+
+function parseRows(output: string): UsageRow[] {
+  const rows: UsageRow[] = []
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || /^quota[:：]?$/i.test(line)) continue
+    const m = ROW_RE.exec(line)
+    if (!m) continue
+    const remaining = Number(m[3])
+    if (!Number.isFinite(remaining)) continue
     rows.push({
-      id,
-      displayName,
-      remaining: frac,
-      resetTime: typeof qi?.resetTime === "string" ? qi.resetTime : undefined,
+      group: m[1].trim(),
+      window: m[2].trim(),
+      remaining,
+      resetRaw: m[4].trim() || undefined,
     })
   }
   return rows
 }
 
-function formatResetIn(resetTime?: string): string | undefined {
-  if (!resetTime) return undefined
-  const ms = Date.parse(resetTime) - Date.now()
-  if (Number.isNaN(ms)) return undefined
-  if (ms <= 0) return "即将重置"
-  const h = Math.floor(ms / 3_600_000)
-  const m = Math.floor((ms % 3_600_000) / 60_000)
-  return h > 0 ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m`
-}
-
 /**
- * 分组配额摘要接口（管理界面 Cli-Proxy-API-Management-Center 实证）：
- * POST /v1internal:retrieveUserQuotaSummary → { groups: [{ displayName, buckets:
- * [{ window: "5h"|"weekly", remainingFraction, resetTime, displayName }] }] }
- * 这是唯一暴露「每周限额」的公开接口；三 URL 主备切换，UA 仿官方 CLI。
+ * 解析重置时刻 → 毫秒时间戳；无法解析或为 epoch（未使用、无重置）时返回 null。
+ * 支持 `2026-12-13T04:11:52Z` 与 `2026-12-13 12:11 CST`（CST 按东八区）。
  */
-const QUOTA_SUMMARY_URLS = [
-  "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-  "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
-  "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-]
-
-/**
- * 仿官方 CLI 的 User-Agent —— **同时是服务端的能力开关**，不是装饰。
- * 实测（2026-10，同一 access_token，仅改 UA）：
- *  - 无 UA → 403；UA=antigravity / 版本 < 1.1.12 → 只下发 1 个组（Claude and GPT models），
- *    不含 Gemini 组，于是取不到 Gemini 配额，卡片恒显 0%；
- *  - 版本 ≥ 1.1.12 → 下发 2 个组（Gemini Models + Claude and GPT models）。
- * 服务端只比对版本号，不校验 os_type / arch。故此处取当前 CLI 版本，勿回退小版本。
- */
-const ANTIGRAVITY_CLI_UA =
-  "antigravity/cli/1.4.8 (aidev_client; os_type=darwin; arch=arm64)"
-
-interface QuotaBucket {
-  /** 稳定标识：gemini-weekly / gemini-5h / 3p-weekly / 3p-5h */
-  bucketId?: string
-  window?: string
-  remainingFraction?: number
-  resetTime?: string
-  displayName?: string
-}
-
-interface QuotaGroup {
-  displayName?: string
-  description?: string
-  buckets?: QuotaBucket[]
-}
-
-async function fetchQuotaSummary(
-  accessToken: string,
-  projectId?: string
-): Promise<QuotaGroup[]> {
-  let lastErr: unknown
-  for (const url of QUOTA_SUMMARY_URLS) {
-    try {
-      const data = (await postJson(
-        url,
-        projectId ? { project: projectId } : {},
-        {
-          Authorization: `Bearer ${accessToken}`,
-          "User-Agent": ANTIGRAVITY_CLI_UA,
-        }
-      )) as Record<string, unknown>
-      const groups = data.groups
-      if (Array.isArray(groups) && groups.length) {
-        return groups as QuotaGroup[]
-      }
-      // 兼容个别账号/版本只在顶层返回 buckets（无 groups）的形态
-      const topBuckets = data.buckets
-      if (Array.isArray(topBuckets) && topBuckets.length) {
-        return [{ displayName: "Quota", buckets: topBuckets as QuotaBucket[] }]
-      }
-      lastErr = new Error("响应缺少 groups")
-    } catch (e) {
-      lastErr = e
-    }
+function parseResetAt(raw?: string): number | null {
+  if (!raw) return null
+  const text = raw.trim()
+  if (!text) return null
+  let iso = text
+  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)\s*([A-Za-z]{2,5})?$/.exec(text)
+  if (m) {
+    const [, date, time, tz] = m
+    const offset = !tz || /^(utc|z)$/i.test(tz) ? "Z" : /^cst$/i.test(tz) ? "+08:00" : null
+    if (offset) iso = `${date}T${time.length === 5 ? `${time}:00` : time}${offset}`
   }
-  throw lastErr ?? new Error("retrieveUserQuotaSummary 请求失败")
+  const ms = Date.parse(iso)
+  if (Number.isNaN(ms)) return null
+  // 1970-01-01：窗口尚未使用，接口不给真实重置时间
+  if (ms <= 0) return null
+  return ms
 }
 
-/**
- * 按 window 取值（5h / weekly 等）取组内配额桶。
- * 服务端可能给 window 精确值，也可能只在 bucketId 里体现周期（gemini-5h / 3p-weekly），
- * 故两处都做包含匹配，避免再次因命名变化取不到桶。
- */
-function pickBucket(group: QuotaGroup | undefined, windows: string[]): QuotaBucket | undefined {
-  if (!group) return undefined
-  const buckets = Array.isArray(group.buckets) ? group.buckets : []
-  const norm = (w: string | undefined) => (w ?? "").trim().toLowerCase()
-  const hit = (b: QuotaBucket) => {
-    const fields = [norm(b.window), norm(b.bucketId)]
-    return windows.some((w) => fields.some((f) => f === w || (f !== "" && f.includes(w))))
+function formatResetIn(ms: number | null): string | undefined {
+  if (ms === null) return undefined
+  const diff = ms - Date.now()
+  if (diff <= 0) return "即将重置"
+  const d = Math.floor(diff / 86_400_000)
+  const h = Math.floor((diff % 86_400_000) / 3_600_000)
+  const min = Math.floor((diff % 3_600_000) / 60_000)
+  if (d > 0) return `${d}d ${String(h).padStart(2, "0")}h`
+  return h > 0 ? `${h}h ${String(min).padStart(2, "0")}m` : `${min}m`
+}
+
+/** 窗口名 → 展示标签与稳定 ID 后缀 */
+function windowMeta(raw: string): { label: string; key: string; order: number } {
+  if (/five[\s-]*hour/i.test(raw)) return { label: "5 小时限额", key: "5h", order: 0 }
+  if (/week/i.test(raw)) return { label: "每周限额", key: "weekly", order: 1 }
+  if (/month/i.test(raw)) return { label: "每月限额", key: "monthly", order: 2 }
+  if (/day/i.test(raw)) return { label: "每日限额", key: "daily", order: 3 }
+  if (/hour/i.test(raw)) return { label: "小时限额", key: "hourly", order: 4 }
+  return { label: raw, key: raw.toLowerCase().replace(/[^a-z0-9]+/g, "-"), order: 9 }
+}
+
+/** 分组名 → 卡片上的短名（保持官方语义，只做缩写） */
+function groupLabel(raw: string): string {
+  if (/gemini/i.test(raw)) return "Gemini"
+  if (/claude/i.test(raw) && /gpt/i.test(raw)) return "Claude & GPT"
+  return raw
+}
+
+function slug(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
+}
+
+export const adapter: Adapter = async () => {
+  const output = await runAgyUsage()
+  const rows = parseRows(output)
+  if (!rows.length) {
+    throw new Error(`未能从 agy -p /usage 解析出配额行：${output.trim().slice(0, 200)}`)
   }
-  return buckets.find(hit)
-}
 
-/**
- * 找出 Gemini 配额组。
- * 服务端同时下发 Gemini 与 Claude & GPT 两组，本面板只展示 Gemini，
- * 故按组名（displayName / description）或桶标识（gemini-5h / gemini-weekly）识别。
- */
-function pickGeminiGroup(groups: QuotaGroup[]): QuotaGroup | undefined {
-  const isGemini = (g: QuotaGroup) => {
-    if (/gemini/i.test(`${g.displayName ?? ""} ${g.description ?? ""}`)) return true
-    const buckets = Array.isArray(g.buckets) ? g.buckets : []
-    return buckets.some((b) => /^gemini[-_]/i.test(b.bucketId ?? ""))
+  // 按分组聚合，组内按 5 小时 → 每周 → 其它排序；分组顺序保持命令输出顺序
+  const groups = new Map<string, UsageRow[]>()
+  for (const row of rows) {
+    const list = groups.get(row.group)
+    if (list) list.push(row)
+    else groups.set(row.group, [row])
   }
-  return groups.find(isGemini)
-}
-
-/**
- * 只取 Gemini 组的「5 小时限额」+「每周限额」两个窗口（真实数据）。
- * Claude & GPT 组不展示；找不到 Gemini 组时返回 null，由适配器回退到
- * 逐模型查询（该路径同样只统计 Gemini 模型）。
- */
-function buildSummaryWindows(
-  groups: QuotaGroup[]
-): { windows: QuotaWindow[]; note: string } | null {
-  const geminiGroup = pickGeminiGroup(groups)
-  if (!geminiGroup) return null
-
-  const frac = (b: QuotaBucket | undefined) =>
-    typeof b?.remainingFraction === "number" && Number.isFinite(b.remainingFraction)
-      ? b.remainingFraction
-      : null
-  const toPercent = (f: number) => Math.min(100, Math.max(0, Math.round((1 - f) * 100)))
-
-  const b5 = pickBucket(geminiGroup, ["5h", "five-hour", "five_hour", "fivehour"])
-  const bWeek = pickBucket(geminiGroup, ["weekly", "week", "7d"])
-  const f5 = frac(b5)
-  const fw = frac(bWeek)
 
   const windows: QuotaWindow[] = []
-  if (f5 !== null) {
-    windows.push({
-      id: "antigravity-5h",
-      label: "5 小时限额",
-      usedPercent: toPercent(f5),
-      resetIn: formatResetIn(b5?.resetTime),
-    })
-  }
-  if (fw !== null) {
-    windows.push({
-      id: "antigravity-weekly",
-      label: "每周限额",
-      usedPercent: toPercent(fw),
-      resetIn: formatResetIn(bWeek?.resetTime),
-    })
-  }
-  if (!windows.length) return null
-  return { windows, note: "Gemini 组配额" }
-}
-
-export const adapter: Adapter = async (config) => {
-  const content = (config.content ?? "").trim()
-  if (!content) throw new Error("缺少 agy 登录 token JSON，请在编辑中粘贴")
-  let cred: Creds
-  try {
-    cred = parseCreds(content)
-  } catch {
-    throw new Error("token JSON 解析失败（应为合法 JSON，见字段提示）")
-  }
-  if (!cred.refreshToken && !cred.accessToken) {
-    throw new Error("未找到 refresh_token / access_token（请先用 agy 登录一次）")
+  for (const [group, list] of groups) {
+    const name = groupLabel(group)
+    const gid = slug(group)
+    list
+      .map((row) => ({ row, meta: windowMeta(row.window) }))
+      .sort((a, b) => a.meta.order - b.meta.order)
+      .forEach(({ row, meta }) => {
+        const remaining = Math.min(100, Math.max(0, row.remaining))
+        windows.push({
+          id: `antigravity-${gid}-${meta.key}`,
+          label: meta.label,
+          group: name,
+          // 数据侧统一用「已用百分比」，展示层再换算为剩余
+          usedPercent: Math.min(100, Math.max(0, Math.round(100 - remaining))),
+          resetIn: formatResetIn(parseResetAt(row.resetRaw)),
+        })
+      })
   }
 
-  // 1) access_token：优先刷新；client 优先级 = 配置字段 > 凭据内 > 默认（clientId 内置 / clientSecret 环境变量）
-  const clientId = (config.clientId ?? "").trim() || cred.clientId || DEFAULT_CLIENT_ID
-  const clientSecret =
-    (config.clientSecret ?? "").trim() || cred.clientSecret || defaultClientSecret()
-  if (cred.refreshToken && !clientSecret) {
-    throw new Error(
-      "缺少 OAuth Client Secret：请在编辑中填写，或设置环境变量 ANTIGRAVITY_CLIENT_SECRET"
-    )
+  return {
+    windows,
+    status: statusFromWindows(windows),
+    note: "agy CLI 配额",
   }
-  let accessToken = cred.accessToken
-  if (cred.refreshToken) {
-    accessToken = await refreshAccessToken(clientId, clientSecret as string, cred.refreshToken)
-  }
-  if (!accessToken) throw new Error("无法获取 access_token")
-
-  // 2) 套餐与项目 ID
-  const { projectId: autoProject, plan } = await loadCodeAssist(accessToken)
-  const projectId = (config.projectId ?? "").trim() || autoProject
-
-  // 3) 优先用分组配额摘要接口（目前唯一暴露「每周限额」的接口）
-  let summaryResult: { windows: QuotaWindow[]; note: string } | null = null
-  try {
-    const groups = await fetchQuotaSummary(accessToken, projectId)
-    summaryResult = buildSummaryWindows(groups)
-  } catch (e) {
-    // 接口不可用时回退到逐模型查询
-    summaryResult = null
-  }
-
-  let windows: QuotaWindow[]
-  let note: string
-  let result: FetchResult
-  if (summaryResult) {
-    windows = summaryResult.windows
-    note = summaryResult.note
-    result = { windows, plan: plan || undefined, status: statusFromWindows(windows), note }
-  } else {
-    // 4) 回退：fetchAvailableModels，只统计 Gemini 模型，5h 取剩余最低者；每周占位
-    const rows = await fetchAvailableModels(accessToken, projectId)
-    if (!rows.length) {
-      throw new Error("响应中未发现带配额的用户模型（可能接口变更或 token 无权限）")
-    }
-    let geminiRows = rows.filter(
-      (r) => /gemini/i.test(r.displayName) || /gemini/i.test(r.id)
-    )
-    const geminiOnly = geminiRows.length > 0
-    if (!geminiOnly) geminiRows = rows
-    geminiRows.sort((a, b) => a.remaining - b.remaining)
-    const bottleneck = geminiRows[0]
-    windows = [
-      {
-        id: "antigravity-5h",
-        label: "5 小时限额",
-        usedPercent: Math.min(100, Math.max(0, Math.round((1 - bottleneck.remaining) * 100))),
-        resetIn: formatResetIn(bottleneck.resetTime),
-        detail: geminiOnly ? "Gemini 模型" : "非 Gemini 模型",
-      },
-    ]
-    note = geminiOnly
-      ? `Gemini ${geminiRows.length} 个模型，取剩余最低显示`
-      : "未发现 Gemini 模型，已降级显示全部模型"
-    result = { windows, plan: plan || undefined, status: statusFromWindows(windows), note }
-  }
-
-  const email = cred.email ?? emailFromIdToken(cred.idToken)
-  if (email) result.accountName = email
-  return result
 }
