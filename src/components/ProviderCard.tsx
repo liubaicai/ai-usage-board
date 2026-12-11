@@ -28,6 +28,15 @@ function isUnknown(w: QuotaWindow): boolean {
   return w.value === "—"
 }
 
+/**
+ * 重置倒计时文案：窗口取不到重置时间时用「—」占位。
+ * 不返回空串——同一卡片内各行右侧必须都有内容，否则视觉参差（如 Antigravity 的
+ * Claude & GPT 组 5 小时窗口未使用时不返回重置时间）。
+ */
+function resetText(w: QuotaWindow): string {
+  return w.resetIn ? `重置 ${w.resetIn}` : "—"
+}
+
 /* 瑞士风格细进度条：3px 轨道，过量/告警转信号红；window 为 null 时渲染灰色占位条 */
 function QuotaBar({
   window: w,
@@ -71,7 +80,7 @@ function QuotaBar({
             danger ? "text-accent" : "text-muted-foreground"
           )}
         >
-          {w.resetIn ? `重置 ${w.resetIn}` : ""}
+          {resetText(w)}
         </span>
       </div>
       <div className="mt-1 flex items-baseline gap-3 sm:mt-1.5">
@@ -152,7 +161,7 @@ function CompactQuotaBar({
             danger ? "text-accent" : "text-muted-foreground"
           )}
         >
-          {w.resetIn ? `重置 ${w.resetIn}` : ""}
+          {resetText(w)}
         </span>
       </div>
       <div className="mt-1 flex items-center gap-2 sm:mt-1.5">
